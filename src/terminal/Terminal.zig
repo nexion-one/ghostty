@@ -17549,3 +17549,203 @@ test "Terminal: eraseDisplay complete at prompt not on last row scrolls" {
 
     try testing.expect(t.screens.active.pages.total_rows > t.screens.active.pages.rows);
 }
+
+test "Terminal: zsh redraw after widening keeps the output above a wrapped prompt" {
+    // Bytes recorded from zsh 5.9 with Ghostty's shell integration and a
+    // two-line starship prompt, typed into a 99-column pane.
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .cols = 99, .rows = 20 });
+    defer t.deinit(alloc);
+    // As libghostty-vt's C API creates it: no prompt clearing on resize.
+    t.flags.shell_redraws_prompt = .false;
+
+    const before =
+        "KEEP5\r\nKEEP6\r\n" ++
+        // PROMPT_SP: a "%" and spaces to the last column, then a space that
+        // wraps, so the prompt's first row continues the "%" row.
+        "\x1b[1m\x1b[7m%\x1b[27m\x1b[1m\x1b[0m" ++ "                                                                                                  " ++ "\r \r" ++
+        "\x1b[0m\x1b[27m\x1b[24m\x1b[J\x1b]133;A;cl=line\x07\x1b]133;A\x07\r\n" ++
+        "\x1b[1;36m/tmp\x1b[0m on \x1b[1;34mcloud\x1b[0m \r\n" ++
+        "22:52:17 \x1b[1;32m\xe2\x9d\xaf\x1b[0m \x1b]133;B\x07\x1b]133;B\x07\x1b[K\x1b[?1h\x1b=\x1b[5 q\x1b[?2004h" ++
+        "e\x08echo w01 w02 w03 w04 w05 w06 w07 w08 w09 w10 w11 w12 w13 w14 w15 w16 w17 w18 w19 w20 w21 \r\x1b[K\x1b[K\x1b[1C\r" ++
+        " w22 w23 w24 w25 w26 w27 w28 w29 w30 w31 w32 w33 w34 w35 w36 w37 w38 w39 w40 w41 w42 w43 w44 w45 w4 \r\x1b[K\x1b[K6\r" ++
+        "6 w47 w48 w49 w50 w51 w52 w53 w54 w55 w56 w57 w58 w59\x1b[A\x1b[A\x1b[42D" ++
+        "\x1b[32me\x1b[32mc\x1b[32mh\x1b[32mo\x1b[39m\x1b[2B\x1b[38C";
+    {
+        var s = t.vtStream();
+        defer s.deinit();
+        s.nextSlice(before);
+    }
+
+    try t.resize(alloc, .{ .cols = 300, .rows = 20 });
+
+    {
+        var s = t.vtStream();
+        defer s.deinit();
+        s.nextSlice("\x1b[A\x1b[A\r\r\x1b[A\x1b[A\x1b[0m\x1b[27m\x1b[24m\x1b[J");
+    }
+
+    const str = try t.plainString(alloc);
+    defer alloc.free(str);
+    try testing.expect(std.mem.indexOf(u8, str, "KEEP6") != null);
+}
+
+test "Terminal: zsh redraw after widening keeps the output above a wrapped prompt, prompt redraw on" {
+    // Bytes recorded from zsh 5.9 with Ghostty's shell integration and a
+    // two-line starship prompt, typed into a 99-column pane.
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .cols = 99, .rows = 20 });
+    defer t.deinit(alloc);
+    // As Ghostty's own terminal has it: prompts cleared on resize.
+    t.flags.shell_redraws_prompt = .true;
+
+    const before =
+        "KEEP5\r\nKEEP6\r\n" ++
+        // PROMPT_SP: a "%" and spaces to the last column, then a space that
+        // wraps, so the prompt's first row continues the "%" row.
+        "\x1b[1m\x1b[7m%\x1b[27m\x1b[1m\x1b[0m" ++ "                                                                                                  " ++ "\r \r" ++
+        "\x1b[0m\x1b[27m\x1b[24m\x1b[J\x1b]133;A;cl=line\x07\x1b]133;A\x07\r\n" ++
+        "\x1b[1;36m/tmp\x1b[0m on \x1b[1;34mcloud\x1b[0m \r\n" ++
+        "22:52:17 \x1b[1;32m\xe2\x9d\xaf\x1b[0m \x1b]133;B\x07\x1b]133;B\x07\x1b[K\x1b[?1h\x1b=\x1b[5 q\x1b[?2004h" ++
+        "e\x08echo w01 w02 w03 w04 w05 w06 w07 w08 w09 w10 w11 w12 w13 w14 w15 w16 w17 w18 w19 w20 w21 \r\x1b[K\x1b[K\x1b[1C\r" ++
+        " w22 w23 w24 w25 w26 w27 w28 w29 w30 w31 w32 w33 w34 w35 w36 w37 w38 w39 w40 w41 w42 w43 w44 w45 w4 \r\x1b[K\x1b[K6\r" ++
+        "6 w47 w48 w49 w50 w51 w52 w53 w54 w55 w56 w57 w58 w59\x1b[A\x1b[A\x1b[42D" ++
+        "\x1b[32me\x1b[32mc\x1b[32mh\x1b[32mo\x1b[39m\x1b[2B\x1b[38C";
+    {
+        var s = t.vtStream();
+        defer s.deinit();
+        s.nextSlice(before);
+    }
+
+    try t.resize(alloc, .{ .cols = 300, .rows = 20 });
+
+    {
+        var s = t.vtStream();
+        defer s.deinit();
+        s.nextSlice("\x1b[A\x1b[A\r\r\x1b[A\x1b[A\x1b[0m\x1b[27m\x1b[24m\x1b[J");
+    }
+
+    const str = try t.plainString(alloc);
+    defer alloc.free(str);
+    try testing.expect(std.mem.indexOf(u8, str, "KEEP6") != null);
+}
+
+test "Terminal: zsh redraw after widening keeps the output above a wrapped prompt, two steps" {
+    // Bytes recorded from zsh 5.9 with Ghostty's shell integration and a
+    // two-line starship prompt, typed into a 99-column pane.
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .cols = 99, .rows = 20 });
+    defer t.deinit(alloc);
+    // As libghostty-vt's C API creates it: no prompt clearing on resize.
+    t.flags.shell_redraws_prompt = .false;
+
+    const before =
+        "KEEP5\r\nKEEP6\r\n" ++
+        // PROMPT_SP: a "%" and spaces to the last column, then a space that
+        // wraps, so the prompt's first row continues the "%" row.
+        "\x1b[1m\x1b[7m%\x1b[27m\x1b[1m\x1b[0m" ++ "                                                                                                  " ++ "\r \r" ++
+        "\x1b[0m\x1b[27m\x1b[24m\x1b[J\x1b]133;A;cl=line\x07\x1b]133;A\x07\r\n" ++
+        "\x1b[1;36m/tmp\x1b[0m on \x1b[1;34mcloud\x1b[0m \r\n" ++
+        "22:52:17 \x1b[1;32m\xe2\x9d\xaf\x1b[0m \x1b]133;B\x07\x1b]133;B\x07\x1b[K\x1b[?1h\x1b=\x1b[5 q\x1b[?2004h" ++
+        "e\x08echo w01 w02 w03 w04 w05 w06 w07 w08 w09 w10 w11 w12 w13 w14 w15 w16 w17 w18 w19 w20 w21 \r\x1b[K\x1b[K\x1b[1C\r" ++
+        " w22 w23 w24 w25 w26 w27 w28 w29 w30 w31 w32 w33 w34 w35 w36 w37 w38 w39 w40 w41 w42 w43 w44 w45 w4 \r\x1b[K\x1b[K6\r" ++
+        "6 w47 w48 w49 w50 w51 w52 w53 w54 w55 w56 w57 w58 w59\x1b[A\x1b[A\x1b[42D" ++
+        "\x1b[32me\x1b[32mc\x1b[32mh\x1b[32mo\x1b[39m\x1b[2B\x1b[38C";
+    {
+        var s = t.vtStream();
+        defer s.deinit();
+        s.nextSlice(before);
+    }
+
+    for (@as([]const u16, &.{ 150, 300 })) |c| try t.resize(alloc, .{ .cols = c, .rows = 20 });
+
+    {
+        var s = t.vtStream();
+        defer s.deinit();
+        s.nextSlice("\x1b[A\x1b[A\r\r\x1b[A\x1b[A\x1b[0m\x1b[27m\x1b[24m\x1b[J");
+    }
+
+    const str = try t.plainString(alloc);
+    defer alloc.free(str);
+    try testing.expect(std.mem.indexOf(u8, str, "KEEP6") != null);
+}
+
+test "Terminal: zsh redraw after widening keeps the output above a wrapped prompt, narrower first" {
+    // Bytes recorded from zsh 5.9 with Ghostty's shell integration and a
+    // two-line starship prompt, typed into a 99-column pane.
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .cols = 99, .rows = 20 });
+    defer t.deinit(alloc);
+    // As libghostty-vt's C API creates it: no prompt clearing on resize.
+    t.flags.shell_redraws_prompt = .false;
+
+    const before =
+        "KEEP5\r\nKEEP6\r\n" ++
+        // PROMPT_SP: a "%" and spaces to the last column, then a space that
+        // wraps, so the prompt's first row continues the "%" row.
+        "\x1b[1m\x1b[7m%\x1b[27m\x1b[1m\x1b[0m" ++ "                                                                                                  " ++ "\r \r" ++
+        "\x1b[0m\x1b[27m\x1b[24m\x1b[J\x1b]133;A;cl=line\x07\x1b]133;A\x07\r\n" ++
+        "\x1b[1;36m/tmp\x1b[0m on \x1b[1;34mcloud\x1b[0m \r\n" ++
+        "22:52:17 \x1b[1;32m\xe2\x9d\xaf\x1b[0m \x1b]133;B\x07\x1b]133;B\x07\x1b[K\x1b[?1h\x1b=\x1b[5 q\x1b[?2004h" ++
+        "e\x08echo w01 w02 w03 w04 w05 w06 w07 w08 w09 w10 w11 w12 w13 w14 w15 w16 w17 w18 w19 w20 w21 \r\x1b[K\x1b[K\x1b[1C\r" ++
+        " w22 w23 w24 w25 w26 w27 w28 w29 w30 w31 w32 w33 w34 w35 w36 w37 w38 w39 w40 w41 w42 w43 w44 w45 w4 \r\x1b[K\x1b[K6\r" ++
+        "6 w47 w48 w49 w50 w51 w52 w53 w54 w55 w56 w57 w58 w59\x1b[A\x1b[A\x1b[42D" ++
+        "\x1b[32me\x1b[32mc\x1b[32mh\x1b[32mo\x1b[39m\x1b[2B\x1b[38C";
+    {
+        var s = t.vtStream();
+        defer s.deinit();
+        s.nextSlice(before);
+    }
+
+    for (@as([]const u16, &.{ 97, 300 })) |c| try t.resize(alloc, .{ .cols = c, .rows = 20 });
+
+    {
+        var s = t.vtStream();
+        defer s.deinit();
+        s.nextSlice("\x1b[A\x1b[A\r\r\x1b[A\x1b[A\x1b[0m\x1b[27m\x1b[24m\x1b[J");
+    }
+
+    const str = try t.plainString(alloc);
+    defer alloc.free(str);
+    try testing.expect(std.mem.indexOf(u8, str, "KEEP6") != null);
+}
+
+test "Terminal: zsh redraw after widening keeps the output above a wrapped prompt, with scrollback" {
+    // Bytes recorded from zsh 5.9 with Ghostty's shell integration and a
+    // two-line starship prompt, typed into a 99-column pane.
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .cols = 99, .rows = 20 });
+    defer t.deinit(alloc);
+    // As libghostty-vt's C API creates it: no prompt clearing on resize.
+    t.flags.shell_redraws_prompt = .false;
+
+    const before =
+        "a\r\na\r\na\r\na\r\na\r\na\r\na\r\na\r\na\r\na\r\na\r\na\r\na\r\na\r\na\r\na\r\na\r\na\r\na\r\na\r\na\r\na\r\na\r\na\r\na\r\na\r\na\r\na\r\na\r\na\r\na\r\na\r\na\r\na\r\na\r\na\r\na\r\na\r\na\r\na\r\n" ++ "KEEP5\r\nKEEP6\r\n" ++
+        // PROMPT_SP: a "%" and spaces to the last column, then a space that
+        // wraps, so the prompt's first row continues the "%" row.
+        "\x1b[1m\x1b[7m%\x1b[27m\x1b[1m\x1b[0m" ++ "                                                                                                  " ++ "\r \r" ++
+        "\x1b[0m\x1b[27m\x1b[24m\x1b[J\x1b]133;A;cl=line\x07\x1b]133;A\x07\r\n" ++
+        "\x1b[1;36m/tmp\x1b[0m on \x1b[1;34mcloud\x1b[0m \r\n" ++
+        "22:52:17 \x1b[1;32m\xe2\x9d\xaf\x1b[0m \x1b]133;B\x07\x1b]133;B\x07\x1b[K\x1b[?1h\x1b=\x1b[5 q\x1b[?2004h" ++
+        "e\x08echo w01 w02 w03 w04 w05 w06 w07 w08 w09 w10 w11 w12 w13 w14 w15 w16 w17 w18 w19 w20 w21 \r\x1b[K\x1b[K\x1b[1C\r" ++
+        " w22 w23 w24 w25 w26 w27 w28 w29 w30 w31 w32 w33 w34 w35 w36 w37 w38 w39 w40 w41 w42 w43 w44 w45 w4 \r\x1b[K\x1b[K6\r" ++
+        "6 w47 w48 w49 w50 w51 w52 w53 w54 w55 w56 w57 w58 w59\x1b[A\x1b[A\x1b[42D" ++
+        "\x1b[32me\x1b[32mc\x1b[32mh\x1b[32mo\x1b[39m\x1b[2B\x1b[38C";
+    {
+        var s = t.vtStream();
+        defer s.deinit();
+        s.nextSlice(before);
+    }
+
+    try t.resize(alloc, .{ .cols = 300, .rows = 20 });
+
+    {
+        var s = t.vtStream();
+        defer s.deinit();
+        s.nextSlice("\x1b[A\x1b[A\r\r\x1b[A\x1b[A\x1b[0m\x1b[27m\x1b[24m\x1b[J");
+    }
+
+    const str = try t.plainString(alloc);
+    defer alloc.free(str);
+    try testing.expect(std.mem.indexOf(u8, str, "KEEP6") != null);
+}

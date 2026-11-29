@@ -2224,6 +2224,21 @@ pub inline fn resize(
         self.cursor.hyperlink = null;
     }
 
+    // When the cursor is on a prompt that wrapped, keep the prompt's rows
+    // apart instead of joining them. A shell redraws its prompt after a
+    // resize by moving the cursor up as many rows as the prompt took at
+    // the old width; joined rows would put that move above the prompt,
+    // where the redraw erases the output (zsh does this). This does not
+    // depend on `prompt_redraw`: that only says whether we clear the
+    // prompt for the shell, and a shell that marks its prompts with
+    // OSC 133 redraws them either way. libghostty-vt embedders start with
+    // `prompt_redraw` off.
+    var kept_prompt: KeptPromptRows = .{};
+    if (opts.reflow and opts.cols > self.pages.cols) {
+        kept_prompt = self.keepPromptRows();
+    }
+    errdefer kept_prompt.restore();
+
     // Perform the resize operation.
     try tw.check(.pages);
     try self.pages.resize(.{
@@ -2355,6 +2370,66 @@ pub inline fn resize(
             page.hyperlink_set.release(page.memory, cursor_hyperlink_id);
         }
     }
+}
+
+/// The wrap flags of the prompt rows that `keepPromptRows` unwrapped,
+/// so a failed resize can put them back.
+const KeptPromptRows = struct {
+    const max_rows = 64;
+
+    start: ?Pin = null,
+    len: usize = 0,
+    wrap: std.StaticBitSet(max_rows) = .empty,
+    wrap_continuation: std.StaticBitSet(max_rows) = .empty,
+
+    fn restore(self: *const KeptPromptRows) void {
+        const start = self.start orelse return;
+        var it = start.rowIterator(.right_down, null);
+        var i: usize = 0;
+        while (i < self.len) : (i += 1) {
+            const pin = it.next() orelse return;
+            const row = pin.rowAndCell().row;
+            row.wrap = self.wrap.isSet(i);
+            row.wrap_continuation = self.wrap_continuation.isSet(i);
+        }
+    }
+};
+
+/// If the cursor is on a prompt or its input, turn the soft wraps
+/// between the prompt's first row and the cursor's row into hard
+/// breaks, so a reflow to more columns keeps them as separate rows.
+/// Returns what it changed. Prompts longer than `max_rows` rows are
+/// left alone.
+fn keepPromptRows(self: *Screen) KeptPromptRows {
+    if (self.cursor.semantic_content == .output) return .{};
+
+    var prompt_it = self.cursor.page_pin.promptIterator(.left_up, null);
+    const start = prompt_it.next() orelse return .{};
+    const cursor_pin = self.cursor.page_pin.*;
+
+    var kept: KeptPromptRows = .{ .start = start };
+    var it = start.rowIterator(.right_down, null);
+    while (it.next()) |pin| {
+        if (kept.len == KeptPromptRows.max_rows) return .{};
+        const row = pin.rowAndCell().row;
+        if (row.wrap) kept.wrap.set(kept.len);
+        if (row.wrap_continuation) kept.wrap_continuation.set(kept.len);
+        kept.len += 1;
+        if (pin.node == cursor_pin.node and pin.y == cursor_pin.y) break;
+    } else return .{};
+
+    // A prompt on one row has nothing to keep apart.
+    if (kept.len < 2) return .{};
+
+    it = start.rowIterator(.right_down, null);
+    var i: usize = 0;
+    while (i < kept.len) : (i += 1) {
+        const pin = it.next().?;
+        const row = pin.rowAndCell().row;
+        if (i + 1 < kept.len) row.wrap = false;
+        if (i > 0) row.wrap_continuation = false;
+    }
+    return kept;
 }
 
 fn clearPromptForRedraw(
@@ -9357,6 +9432,138 @@ test "Screen: resize more cols with cursor not at prompt" {
         const expected = "ABCDE\n> echo\noutput";
         try testing.expectEqualStrings(expected, contents);
     }
+}
+
+test "Screen: resize more cols keeps the rows of a wrapped prompt" {
+    // A shell redraws its prompt after a resize by moving the cursor up
+    // as many rows as the prompt took at the old width. If the reflow
+    // joined the wrapped prompt rows, that move lands in the output above
+    // the prompt and the shell erases it (zsh does this).
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var s = try init(io, alloc, .{ .cols = 10, .rows = 6, .max_scrollback_bytes = 0 });
+    defer s.deinit();
+
+    // zig fmt: off
+    try s.testWriteString("out1\nout2\n");
+    s.cursorSetSemanticContent(.{ .prompt = .initial });
+    try s.testWriteString("> ");
+    s.cursorSetSemanticContent(.{ .input = .clear_eol });
+    try s.testWriteString("abcdefghijklmnop");
+    // zig fmt: on
+
+    try testing.expectEqual(3, s.cursor.y);
+    try testing.expectEqual(8, s.cursor.x);
+
+    try s.resize(.{
+        .cols = 30,
+        .rows = 6,
+        .prompt_redraw = .true,
+    });
+
+    // The prompt still takes two rows and the cursor is on the second,
+    // so one row up is the prompt's first row, not "out2".
+    try testing.expectEqual(3, s.cursor.y);
+    try testing.expectEqual(8, s.cursor.x);
+    {
+        const contents = try s.dumpStringAlloc(alloc, .{ .viewport = .{} });
+        defer alloc.free(contents);
+        try testing.expectEqualStrings("out1\nout2", contents);
+    }
+}
+
+test "Screen: resize more cols keeps the rows of a wrapped prompt without prompt redraw" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var s = try init(io, alloc, .{ .cols = 10, .rows = 6, .max_scrollback_bytes = 0 });
+    defer s.deinit();
+
+    // zig fmt: off
+    try s.testWriteString("out1\nout2\n");
+    s.cursorSetSemanticContent(.{ .prompt = .initial });
+    try s.testWriteString("> ");
+    s.cursorSetSemanticContent(.{ .input = .clear_eol });
+    try s.testWriteString("abcdefghijklmnop");
+    // zig fmt: on
+
+    try s.resize(.{
+        .cols = 30,
+        .rows = 6,
+        .prompt_redraw = .false,
+    });
+
+    // Nothing is cleared, but the prompt still takes two rows.
+    try testing.expectEqual(3, s.cursor.y);
+    {
+        const contents = try s.dumpStringAlloc(alloc, .{ .viewport = .{} });
+        defer alloc.free(contents);
+        try testing.expectEqualStrings("out1\nout2\n> abcdefgh\nijklmnop", contents);
+    }
+}
+
+test "Screen: resize more cols joins wrapped rows when the cursor is in output" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var s = try init(io, alloc, .{ .cols = 10, .rows = 6, .max_scrollback_bytes = 0 });
+    defer s.deinit();
+
+    // zig fmt: off
+    s.cursorSetSemanticContent(.{ .prompt = .initial });
+    try s.testWriteString("> ");
+    s.cursorSetSemanticContent(.{ .input = .clear_eol });
+    try s.testWriteString("cat\n");
+    s.cursorSetSemanticContent(.output);
+    try s.testWriteString("abcdefghijklmnop");
+    // zig fmt: on
+
+    try s.resize(.{
+        .cols = 30,
+        .rows = 6,
+        .prompt_redraw = .true,
+    });
+
+    try testing.expectEqual(1, s.cursor.y);
+    {
+        const contents = try s.dumpStringAlloc(alloc, .{ .viewport = .{} });
+        defer alloc.free(contents);
+        try testing.expectEqualStrings("> cat\nabcdefghijklmnop", contents);
+    }
+}
+
+test "Screen: resize more cols still joins wrapped output" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+    const io = testing.io;
+
+    var s = try init(io, alloc, .{ .cols = 10, .rows = 6, .max_scrollback_bytes = 0 });
+    defer s.deinit();
+
+    // zig fmt: off
+    try s.testWriteString("0123456789abcdef\n");
+    s.cursorSetSemanticContent(.{ .prompt = .initial });
+    try s.testWriteString("> ");
+    s.cursorSetSemanticContent(.{ .input = .clear_eol });
+    try s.testWriteString("ls");
+    // zig fmt: on
+
+    try s.resize(.{
+        .cols = 30,
+        .rows = 6,
+        .prompt_redraw = .true,
+    });
+
+    {
+        const contents = try s.dumpStringAlloc(alloc, .{ .viewport = .{} });
+        defer alloc.free(contents);
+        try testing.expectEqualStrings("0123456789abcdef", contents);
+    }
+    try testing.expectEqual(1, s.cursor.y);
 }
 
 test "Screen: resize with prompt_redraw last clears only one line" {
